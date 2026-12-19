@@ -13,7 +13,11 @@
 </div>
 
 ## 📰 更新动态
-
+- [2026-12-20] 显存优化：
+1. 3D Upscaler 节点增加了 Temporal Chunk Size 下拉选项：Temporal Chunk Size (32 速度优先)/(16 默认值 速度与显存折中)/(8 低显存模式)
+2. 放大前卸载 ComfyUI 管理的模型，避免 H3 生成模型占着显存时直接加载 Upscaler。
+3. 推理使用 try/finally，确保 CUDA OOM 后也能清理 Upscaler 的 GPU 占用。
+4. 保留现有模型缓存、归一化和输出逻辑，尽量减少对画质和工作流的影响。
 - [2026-11-10] 🚀 **发布 2D 卷积版本 `minimax_h3_latent_upscaler_2d_conv_v1`**：新权重为 2D 卷积主干（Conv2d）+ 穿插时序卷积（Conv1d），参数量 **1.82 亿**（3D 版 3.45 亿，约为一半），fp16 权重约 **364 MB**（3D 版约 691 MB）。在全部 36 个倍率上，latent MSE 相对三线性降低 **84.7%**（3D 版 61.1%）；1.1×–1.4× 低倍率仍有约 **80%** 的改善（3D 版此时只有 28%）；像素域平均 PSNR **30.47 dB**（3D 版 29.30 dB）。同时支持 **6 档锐度**（3D 版无可调锐度），并覆盖 1.1×–4.0× 全倍率。3D 版只在它训练过的 2×/2.25×/2.5×/4× 上略有优势，且幅度有限：按统一口径「相对三线性的改善」，这四个倍率 2D 是 **83.0%–86.4%**、3D 是 **84.7%–89.1%**，只差 **1.0–3.3 个百分点**（绝对 MSE 差 0.004–0.024）——「3D 比 2D 低 7.5%–30.5%」是在这层很小残差上算的相对差，不是量级差距。时序一致性也略强（帧间差比值 0.867 vs 0.850，偏离真值 13.3% vs 15.0%），差距同样很小。明细见下方「选哪份权重」对比表。完整对比见[对比报告](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/blob/main/examples/3D_Conv_v1_vs_2D_Conv_v1.html)。
 - [2026-11-10] 🧩 **2D 节点能力补齐，与 3D 参数对齐**：2D 节点现支持三种缩放模式（`scale by multiplier` / `target dimensions` / `megapixels`）、`rocm` 后端、`force_unload` 显存卸载、像素网格 `align` 对齐，新增 **Sharpness 锐度档位**（1–6）与 **Temporal Chunking 时间分块**（`chunked` / `single pass`）。
 - [2026-08-28] 🚀 **新增组合节点 — MMH3 Split Upscale**：新增三个节点（`MMH3 Temporal Split Params`、`MMH3 Spatial Split Params`、`MMH3 Split Upscale`），对 H3 视频做**分块式「高清重采样」放大**。该组合是在 **Comfyui-MMH3-UltimateUpscale** 项目基础上拆解优化而来——把 AV latent 沿时间切块、沿空间分块，逐块重采样后再无缝拼接；相比原版主要增强：更稳的拼接（`seam_denoise` + probe 门控二道缝修补）、颜色零漂移（空间+时间两级颜色匹配 + 首块/每 chunk 钉源）、三重时间锚（frame-0 / motion / identity）、更易用（空间参数简化为重叠率/渐变率百分比并自动吸附网格）、更轻量（移除内置放大模型，改接外部预放大 latent）。
