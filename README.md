@@ -13,7 +13,12 @@ Learned · High-fidelity · 2D & 3D Variants
 </div>
 
 ## 📰 News
-
+VRAM Optimization:
+- [2026-12-20] Added a Temporal Chunk Size​ dropdown option to the 3D Upscaler​ node:
+Temporal Chunk Size (32 – Speed Priority) / (16 – Default, balanced speed and VRAM usage) / (8 – Low VRAM Mode)
+Unload models managed by ComfyUI before upscaling to avoid directly loading the Upscaler while the H3 generation model is still occupying VRAM.
+Use try/finally​ during inference to ensure that the Upscaler’s GPU memory is properly released even after a CUDA OOM (Out Of Memory) error.
+Preserve the existing model caching, normalization, and output logic to minimize any impact on image quality and workflow behavior.
 - [2026-11-10] 🚀 **New 2D-conv release — `minimax_h3_latent_upscaler_2d_conv_v1`**: a 2D conv backbone (Conv2d) with interleaved temporal Conv1d — **182M parameters** (3D: 345M, roughly half) and a **~364 MB** fp16 checkpoint (3D: ~691 MB). Across all 36 scales it cuts latent MSE by **84.7%** vs trilinear (3D: 61.1%); below 1.5× it still delivers ~**80%** (3D only 28%); pixel-domain PSNR averages **30.47 dB** (3D: 29.30 dB). It also offers **6 sharpness tiers** (the 3D model has none) and covers the full 1.1×–4.0× range. The 3D model only leads on the scales it was trained on (2×/2.25×/2.5×/4×), and that lead is small: measured on the shared trilinear baseline, 2D lands at **83.0%–86.4%** and 3D at **84.7%–89.1%** — a **1.0–3.3 percentage-point** gap (absolute MSE difference 0.004–0.024). The "3D is 7.5%–30.5% better" figure is a relative difference on top of that already tiny residual, not a difference in overall quality. Temporal consistency is only marginally better too (frame-diff ratio 0.867 vs 0.850). See the [full comparison report](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/blob/main/examples/3D_Conv_v1_vs_2D_Conv_v1.html) and the per-scale chart below.
 - [2026-11-10] 🧩 **2D node brought up to parity with 3D**: three resize modes (`scale by multiplier` / `target dimensions` / `megapixels`), `rocm` backend, `force_unload` VRAM offload, pixel-grid `align`; plus a new **Sharpness** tier selector (1–6) and **Temporal Chunking** (`chunked` / `single pass`).
 
