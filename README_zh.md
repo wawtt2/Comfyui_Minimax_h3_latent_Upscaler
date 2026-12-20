@@ -13,7 +13,13 @@
 </div>
 
 ## 📰 更新动态
-- [2026-12-20] 显存优化：
+- [2026-12-20]
+1. 完整 Latent 改为 CPU 暂存：不再把整段视频复制到 GPU。
+2. 完整输入和输出累积缓冲区放在 CPU。
+3. 输出结果在 CPU 累积：避免完整的 out_full 和 weight_full 长时间占用显存。
+4. 使用 CPU FP32 混合累积：降低分块融合时 FP16 累积产生的精度损失。
+5. OOM 自动降级重试：例如 16 帧仍然 OOM，会自动尝试 8 帧，而不是直接终止任务。
+- [2026-12-19] 显存优化：
 1. 3D Upscaler 节点增加了 Temporal Chunk Size 下拉选项：Temporal Chunk Size (32 速度优先)/(16 默认值 速度与显存折中)/(8 低显存模式)
 2. 放大前卸载 ComfyUI 管理的模型，避免 H3 生成模型占着显存时直接加载 Upscaler。
 3. 推理使用 try/finally，确保 CUDA OOM 后也能清理 Upscaler 的 GPU 占用。
