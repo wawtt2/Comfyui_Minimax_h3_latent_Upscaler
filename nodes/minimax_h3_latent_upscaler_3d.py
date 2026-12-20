@@ -1,17 +1,13 @@
 """
 Minimax H3 Latent Upscaler - ComfyUI inference node (pure 3D conv version)
-- [终极融合] 引入时间分块(Temporal Chunking)与 Replicate Padding，解决长视频 OOM 与末尾闪烁
-- [底层黑科技] 显式 .contiguous() 消除隐式显存拷贝尖峰
-- [底层黑科技] Zero-Copy 零拷贝加载模型，防止系统内存(RAM)峰值爆满
-- [底层黑科技] 接入 ComfyUI 原生 soft_empty_cache，彻底清理显存碎片
-- [终极整合] 推理结束后将模型踢回CPU，释放显存给后续节点(可选开关)
-- [终极整合] 强制长宽双向对齐到32的倍数，彻底解决底部光带(Light Banding)问题
-- [终极整合] 放弃 In-place 原地操作，保障 FP16/FP32 下的数值精度与画质
-- [新增] 完美支持 ROCm (AMD GPU) 加速
-- [新增] 支持子文件夹模型管理 (PR #30)
-- [新增] 强制卸载模型开关 (force_unload)
-- 3 resize modes: scale by multiplier / target dimensions / megapixels
-- Auto-detects model architecture (channels, blocks, temporal layout)
+- Temporal chunking with Replicate Padding and overlap blending.
+- Memory-aware CPU staging: only the active temporal window is sent to CUDA.
+- Quality-first chunk policy: preserve the workflow-requested chunk size;
+  reduce it only after an actual CUDA OOM.
+- CPU FP32 overlap accumulation to minimize blend-rounding error.
+- ComfyUI model cleanup and optional model offload after inference.
+- Spatial dimensions are aligned to multiples of 32.
+- Supports CUDA/ROCm where the installed PyTorch build supports the device.
 """
 import torch
 import torch.nn as nn
@@ -242,6 +238,15 @@ class LatentResizer3D(nn.Module):
         self.conv_out = nn.Conv3d(channels, in_channels, 3, padding=1)
 
     def forward(self, x, scale=None, target_size=None, enable_chunking=True, chunk_size=16):
+        """
+        Memory-aware temporal inference.
+
+        The complete latent and output accumulator stay on CPU. Only one
+        temporal window (including context frames) is transferred to the
+        model device at a time. This avoids keeping x_padded and out_full on
+        the GPU, which previously consumed a large part of VRAM before the
+        3D-convolution activations/workspace were allocated.
+        """
         if target_size is not None:
             size = target_size
         elif scale is not None:
@@ -253,64 +258,149 @@ class LatentResizer3D(nn.Module):
             return x
 
         B, C, T, H, W = x.shape
+        model_device = next(self.parameters()).device
+        input_dtype = x.dtype
 
+        # Find the temporal receptive-field context used by TemporalConv.
         tk = 0
-        for b in self.in_blocks:
-            if isinstance(b, TemporalConv):
-                tk = b.dwconv.weight.shape[2]
+        for block in self.in_blocks:
+            if isinstance(block, TemporalConv):
+                tk = block.dwconv.weight.shape[2]
                 break
-
         overlap = tk
-        chunk = int(chunk_size)
-        if chunk not in (8, 16, 32):
-            raise ValueError(f"Unsupported temporal chunk size: {chunk}. Choose 8, 16, or 32.")
+
+        requested_chunk = int(chunk_size)
+        if requested_chunk not in (8, 16, 32):
+            raise ValueError(
+                f"Unsupported temporal chunk size: {requested_chunk}. Choose 8, 16, or 32."
+            )
+
+        # Quality-first policy:
+        # Keep the workflow's requested temporal chunk size unchanged on the
+        # first attempt. VRAM capacity alone must not silently change temporal
+        # context and therefore alter the model's output. If CUDA actually
+        # runs out of memory, the retry path below reduces the chunk size.
+        chunk = requested_chunk
 
         if not enable_chunking or T <= chunk:
-            return self._forward_seg(x, scale, size)
+            return self._forward_seg(x.to(model_device), scale, size)
 
-        print(f"[MinimaxH3-3D] temporal chunking: T={T} chunks={(T + chunk - 1) // chunk} overlap={overlap}")
+        # Keep the padded source on CPU. F.pad is inexpensive here compared
+        # with retaining a full-resolution video tensor in GPU memory.
+        cpu_device = torch.device("cpu")
+        x_cpu = x.to(device=cpu_device)
+        x_padded = F.pad(
+            x_cpu, (0, 0, 0, 0, overlap, overlap), mode="replicate"
+        )
 
-        x_padded = F.pad(x, (0, 0, 0, 0, overlap, overlap), mode='replicate')
+        def run_chunks(active_chunk):
+            out_full = torch.zeros(
+                B, C, T, size[-2], size[-1],
+                device=cpu_device, dtype=torch.float32
+            )
+            weight_full = torch.zeros(
+                1, 1, T, 1, 1, device=cpu_device, dtype=torch.float32
+            )
 
-        out_full = torch.zeros(B, C, T, size[-2], size[-1], device=x.device, dtype=x.dtype)
-        weight_full = torch.zeros(1, 1, T, 1, 1, device=x.device, dtype=x.dtype)
+            start = 0
+            chunk_count = (T + active_chunk - 1) // active_chunk
+            print(
+                f"[MinimaxH3-3D] temporal chunking: T={T} "
+                f"chunks={chunk_count} chunk={active_chunk} overlap={overlap} "
+                f"accumulator=CPU"
+            )
 
-        start = 0
-        while start < T:
-            seg_start = start
-            seg_end = min(T, start + chunk)
-            out_start = max(0, seg_start - overlap)
-            out_end = min(T, seg_end + overlap)
-            lo = max(0, out_start - overlap)
-            hi = min(T + 2 * overlap, out_end + overlap)
+            while start < T:
+                seg_start = start
+                seg_end = min(T, start + active_chunk)
+                out_start = max(0, seg_start - overlap)
+                out_end = min(T, seg_end + overlap)
+                lo = max(0, out_start - overlap)
+                hi = min(T + 2 * overlap, out_end + overlap)
 
-            seg = x_padded[:, :, lo:hi].contiguous()
-            seg_size = (hi - lo, size[-2], size[-1])
-            seg_out = self._forward_seg(seg, scale, seg_size)
+                # Only this window is sent to CUDA.
+                seg_cpu = x_padded[:, :, lo:hi].contiguous()
+                seg = seg_cpu.to(
+                    device=model_device, dtype=next(self.parameters()).dtype
+                )
+                del seg_cpu
 
-            s0 = (out_start + overlap) - lo
-            s1 = s0 + (out_end - out_start)
-            valid_out = seg_out[:, :, s0:s1]
-            n_valid = out_end - out_start
+                seg_size = (hi - lo, size[-2], size[-1])
+                seg_out = self._forward_seg(seg, scale, seg_size)
 
-            weight = torch.ones(n_valid, device=x.device, dtype=x.dtype)
-            if seg_start > out_start:
-                blend_len = seg_start - out_start
-                weight[:blend_len] = torch.arange(1, blend_len + 1, device=x.device, dtype=x.dtype) / (blend_len + 1)
-            if out_end > seg_end:
-                blend_len = out_end - seg_end
-                weight[-blend_len:] = torch.arange(blend_len, 0, -1, device=x.device, dtype=x.dtype) / (blend_len + 1)
+                s0 = (out_start + overlap) - lo
+                s1 = s0 + (out_end - out_start)
+                valid_out = seg_out[:, :, s0:s1]
 
-            out_full[:, :, out_start:out_end] += valid_out * weight.view(1, 1, n_valid, 1, 1)
-            weight_full[:, :, out_start:out_end] += weight.view(1, 1, n_valid, 1, 1)
+                # Accumulate on CPU in FP32 to avoid FP16 blend-rounding.
+                valid_cpu = valid_out.to(device=cpu_device, dtype=torch.float32)
+                n_valid = out_end - out_start
+                weight = torch.ones(n_valid, device=cpu_device, dtype=torch.float32)
+                if seg_start > out_start:
+                    blend_len = seg_start - out_start
+                    weight[:blend_len] = (
+                        torch.arange(1, blend_len + 1, dtype=torch.float32)
+                        / (blend_len + 1)
+                    )
+                if out_end > seg_end:
+                    blend_len = out_end - seg_end
+                    weight[-blend_len:] = (
+                        torch.arange(blend_len, 0, -1, dtype=torch.float32)
+                        / (blend_len + 1)
+                    )
 
-            start += chunk
-            del seg, seg_out, valid_out
-            if start % (chunk * 4) == 0:
+                out_full[:, :, out_start:out_end] += (
+                    valid_cpu * weight.view(1, 1, n_valid, 1, 1)
+                )
+                weight_full[:, :, out_start:out_end] += weight.view(
+                    1, 1, n_valid, 1, 1
+                )
+
+                start += active_chunk
+                del seg, seg_out, valid_out, valid_cpu, weight
+                if model_device.type == "cuda":
+                    # Release inactive allocator blocks between windows.
+                    torch.cuda.empty_cache()
+                if start % (active_chunk * 4) == 0:
+                    gc.collect()
+
+            out_full.div_(weight_full.clamp_(min=1e-8))
+            return out_full.to(dtype=input_dtype)
+
+        # If a selected chunk still exceeds available VRAM, retry with a
+        # smaller temporal window. The failed partial CPU accumulator is
+        # discarded when run_chunks unwinds.
+        candidates = [chunk]
+        if model_device.type == "cuda":
+            candidates += [v for v in (16, 8) if v < chunk]
+        last_error = None
+        for active_chunk in candidates:
+            try:
+                return run_chunks(active_chunk)
+            except RuntimeError as exc:
+                is_oom = (
+                    isinstance(exc, getattr(torch, "OutOfMemoryError", RuntimeError))
+                    or "out of memory" in str(exc).lower()
+                    or "cuda error: out of memory" in str(exc).lower()
+                )
+                if not is_oom or active_chunk == candidates[-1]:
+                    raise
+                last_error = exc
+                print(
+                    f"[MinimaxH3-3D] CUDA OOM at chunk={active_chunk}; "
+                    "retrying with a smaller temporal chunk."
+                )
+                del x_padded
                 gc.collect()
-
-        out_full = out_full / weight_full.clamp(min=1e-8)
-        return out_full
+                if model_device.type == "cuda":
+                    torch.cuda.empty_cache()
+                # Recreate the padded CPU view for the next attempt.
+                x_padded = F.pad(
+                    x_cpu, (0, 0, 0, 0, overlap, overlap), mode="replicate"
+                )
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("Latent upscaler inference failed without an error.")
 
     def _forward_seg(self, x, scale, size):
         scale_emb = torch.tensor(
@@ -544,7 +634,9 @@ class MinimaxH3LatentUpscaler3D(io.ComfyNode):
             except Exception as e:
                 print(f"[MinimaxH3-3D] Warning: could not fully unload ComfyUI models: {e}")
 
-        s = src.to(device=dev, dtype=compute_dtype, copy=True)
+        # Stage the full latent on CPU. GPU memory is reserved for the model
+        # and the currently processed temporal window only.
+        s = src.to(device="cpu", dtype=compute_dtype)
         if was_4d:
             s = s.unsqueeze(2)
 
@@ -596,7 +688,7 @@ class MinimaxH3LatentUpscaler3D(io.ComfyNode):
         inference_succeeded = False
         try:
             model = load_model(model_name, dev, precision)
-            norm_mean, norm_std = _make_norm_tensors(dev, compute_dtype)
+            norm_mean, norm_std = _make_norm_tensors(torch.device("cpu"), compute_dtype)
 
             with torch.inference_mode():
                 s_norm = (s - norm_mean) / norm_std
