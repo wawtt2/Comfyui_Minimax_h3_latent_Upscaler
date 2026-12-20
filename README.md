@@ -14,7 +14,13 @@ Learned · High-fidelity · 2D & 3D Variants
 
 ## 📰 News
 VRAM Optimization:
-- [2026-12-20] Added a Temporal Chunk Size​ dropdown option to the 3D Upscaler​ node:
+ - [2026-12-20]
+   Temporal chunking with Replicate Padding and overlap blending.
+ Memory-aware CPU staging: only the active temporal window is sent to CUDA.
+ Quality-first chunk policy: preserve the workflow-requested chunk size;
+  reduce it only after an actual CUDA OOM.
+ CPU FP32 overlap accumulation to minimize blend-rounding error.
+- [2026-12-19] Added a Temporal Chunk Size​ dropdown option to the 3D Upscaler​ node:
 Temporal Chunk Size (32 – Speed Priority) / (16 – Default, balanced speed and VRAM usage) / (8 – Low VRAM Mode)
 Unload models managed by ComfyUI before upscaling to avoid directly loading the Upscaler while the H3 generation model is still occupying VRAM.
 Use try/finally​ during inference to ensure that the Upscaler’s GPU memory is properly released even after a CUDA OOM (Out Of Memory) error.
